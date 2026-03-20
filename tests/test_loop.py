@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ import pytest
 from script_forge.backends.mock import MockBackend
 from script_forge.loop import run_loop, should_stop
 from script_forge.models import ProjectState
-from script_forge.state import save_state
+from script_forge.state import load_state, save_state
 
 
 def _make_mock_backend_for_loop() -> MockBackend:
@@ -102,3 +103,31 @@ class TestRunLoop:
 
         state_path = tmp_workspace / ".script-forge" / "state.json"
         assert state_path.exists()
+
+    def test_keep_threshold_respected(self, tmp_workspace: Path):
+        """Candidate with delta=1 should be discarded when keep_threshold=2."""
+        _init_workspace_with_git(tmp_workspace)
+        backend = _make_mock_backend_for_loop()
+        run_loop(tmp_workspace, mode="micro", rounds=1, backend=backend, keep_threshold=2)
+        state = load_state(tmp_workspace)
+        assert state.total_discards == 1
+        assert state.total_keeps == 0
+
+    def test_on_round_callback_called(self, tmp_workspace: Path):
+        """on_round callback should be called with ExperimentRecord after each round."""
+        _init_workspace_with_git(tmp_workspace)
+        backend = _make_mock_backend_for_loop()
+        records = []
+        run_loop(tmp_workspace, mode="micro", rounds=1, backend=backend, on_round=records.append)
+        assert len(records) == 1
+        assert hasattr(records[0], 'delta')
+
+    def test_stop_event_stops_loop(self, tmp_workspace: Path):
+        """Setting stop_event should stop the loop after current round."""
+        _init_workspace_with_git(tmp_workspace)
+        backend = _make_mock_backend_for_loop()
+        stop = threading.Event()
+        stop.set()  # Pre-set: loop should exit immediately
+        run_loop(tmp_workspace, mode="micro", rounds=10, backend=backend, stop_event=stop)
+        state = load_state(tmp_workspace)
+        assert state.round_number == 0  # Never ran a round

@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from rich.console import Console
 
@@ -50,6 +51,9 @@ def run_loop(
     rounds: int | None,
     backend: BackendProtocol,
     sequence: str | None = None,
+    keep_threshold: int = 1,
+    on_round: Callable[[ExperimentRecord], None] | None = None,
+    stop_event: threading.Event | None = None,
 ) -> None:
     """Run the optimization loop."""
     # Reconcile before anything
@@ -76,17 +80,23 @@ def run_loop(
         state.current_sequence = sequences[0].id
 
     while not should_stop(state, rounds, stall_limit):
+        if stop_event is not None and stop_event.is_set():
+            break
+
         try:
             if state.current_mode == "macro":
-                _run_macro_round(workspace, state, criteria, backend)
+                record = _run_macro_round(workspace, state, criteria, backend, keep_threshold=keep_threshold)
             else:
-                _run_micro_round(workspace, state, criteria, backend, sequences, target_sequence=sequence)
+                record = _run_micro_round(workspace, state, criteria, backend, sequences, target_sequence=sequence, keep_threshold=keep_threshold)
         except Exception as e:
             logger.error("Round %d failed: %s", state.round_number, e)
             console.print(f"[red]Round {state.round_number} error: {e}[/red]")
             state.round_number += 1
             save_state(workspace, state)
             continue
+
+        if on_round is not None and record is not None:
+            on_round(record)
 
         # Auto mode transitions
         if state.auto_phase == "macro_initial" and state.macro_rounds_done >= 3:
@@ -109,6 +119,7 @@ def run_loop(
 
         save_state(workspace, state)
 
+    save_state(workspace, state)
     _print_final_summary(workspace, state)
 
 
@@ -119,7 +130,8 @@ def _run_micro_round(
     backend: BackendProtocol,
     sequences: list,
     target_sequence: str | None = None,
-) -> None:
+    keep_threshold: int = 1,
+) -> ExperimentRecord | None:
     """Execute one micro round on the current sequence."""
     seq_id = state.current_sequence
     if seq_id is None:
@@ -177,12 +189,12 @@ def _run_micro_round(
         score_before=baseline,
         score_after=new_score,
         delta=delta,
-        status="keep" if delta >= 1 else "discard",
+        status="keep" if delta >= keep_threshold else "discard",
         description=meta["description"],
     )
 
     # Keep or discard
-    if delta >= 1:
+    if delta >= keep_threshold:
         short_hash = commit_keep(workspace, seq_id, f"keep: {meta['description']} (delta={delta:+d})")
         record.commit = short_hash
         state.baseline_scores[seq_id] = new_score.to_dict()
@@ -210,13 +222,16 @@ def _run_micro_round(
                 console.print(f"  [yellow]Stalled on {seq_id}, moving to {seq.id}[/yellow]")
                 break
 
+    return record
+
 
 def _run_macro_round(
     workspace: Path,
     state: ProjectState,
     criteria: str,
     backend: BackendProtocol,
-) -> None:
+    keep_threshold: int = 1,
+) -> ExperimentRecord | None:
     """Execute one macro round."""
     console.print(f"\n[bold]Round {state.round_number + 1} (macro)[/bold]")
 
@@ -279,11 +294,11 @@ def _run_macro_round(
         score_before=global_score,
         score_after=new_global,
         delta=delta,
-        status="keep" if delta >= 1 else "discard",
+        status="keep" if delta >= keep_threshold else "discard",
         description=meta["description"],
     )
 
-    if delta >= 1:
+    if delta >= keep_threshold:
         short_hash = commit_keep(workspace, target_seq.id, f"macro keep: {meta['description']} (delta={delta:+d})")
         record.commit = short_hash
         state.baseline_scores["global"] = new_global.to_dict()
@@ -300,6 +315,8 @@ def _run_macro_round(
     update_results_tsv(workspace, record)
     state.round_number += 1
     state.macro_rounds_done += 1
+
+    return record
 
 
 def _print_final_summary(workspace: Path, state: ProjectState) -> None:
