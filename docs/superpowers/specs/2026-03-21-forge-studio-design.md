@@ -71,7 +71,7 @@ forge-studio/
 | Rounds | Number input | 10 | 1–100 |
 | Reasoning Effort | Dropdown | Medium | Low, Medium, High (passed as `--reasoning-effort` flag to `claude -p`) |
 | Mode | Dropdown | Auto | Auto, Macro, Micro |
-| Keep Threshold | Number input | 1 | 0–10 (passed to `run_loop` via new `keep_threshold` parameter) |
+| Keep Threshold | Number input | 1 | 1–10 (passed to `run_loop` via new `keep_threshold` parameter; min 1 to preserve stall detection semantics) |
 
 **Start/Stop button** — Full-width, green "▶ START" / red "⏹ STOP" toggle
 
@@ -187,7 +187,7 @@ The plugin adapter requires these targeted changes to the existing `script-forge
 
 - **`initialize()`** — Full workspace setup sequence:
   1. Create workspace directory + subdirs (`input/`, `sequences/`, `derived/`, `experiments/`, `exports/`, `.script-forge/`)
-  2. Write input text to a temp `.docx` file (or `.txt` with docx wrapper)
+  2. Write input text to a temp `.docx` file via `python-docx` (one paragraph per line — `split_screenplay()` requires a real `.docx`)
   3. Copy criteria text to `criteria.md`
   4. Generate `project.toml` config
   5. Create `.gitignore`
@@ -197,15 +197,16 @@ The plugin adapter requires these targeted changes to the existing `script-forge
   9. Return `{session_id, sequences: [...]}`
 
 - **`run()`** — Runs optimization in a background thread:
-  1. Create `threading.Event` as `stop_event`
-  2. Create `asyncio.Queue` as result channel
-  3. Define `on_round(record: ExperimentRecord)` callback that converts `ExperimentRecord` → `RoundResult` and puts it on the queue
-  4. Spawn `threading.Thread` calling `run_loop(workspace, ..., on_round=on_round, stop_event=stop_event, keep_threshold=config["keep_threshold"])`
-  5. `async for` on the queue, yielding `RoundResult` objects
+  1. Acquire workspace lock via `acquire_lock(workspace)` (if already locked, raise → API returns 409)
+  2. Create `threading.Event` as `stop_event`
+  3. Create `queue.Queue` (thread-safe) as result channel
+  4. Define `on_round(record: ExperimentRecord)` callback that converts `ExperimentRecord` → `RoundResult` and puts it on the queue. Callback is invoked **after** keep/discard side effects and history persistence complete, so SSE and `/status` stay consistent.
+  5. Spawn `threading.Thread` calling `run_loop(workspace, ..., on_round=on_round, stop_event=stop_event, keep_threshold=config["keep_threshold"])` wrapped in `try/finally` that releases the lock and puts a `None` sentinel on the queue
+  6. Async bridge: poll `queue.Queue` via `asyncio.get_event_loop().run_in_executor()`, yield `RoundResult` objects until `None` sentinel
 
-- **`stop()`** — Sets `stop_event`, which `run_loop` checks at the top of each iteration. The loop finishes the current round (no mid-round cancellation), then exits.
+- **`stop()`** — Sets `stop_event`, which `run_loop` checks at the top of each iteration. The loop finishes the current round (no mid-round cancellation), then exits. Lock is released by the `finally` block in the worker thread.
 
-- **`get_current_text()`** — Reads manifest, concatenates all `sequences/*.md` in order
+- **`get_current_text()`** — On-demand read: loads manifest, concatenates all `sequences/*.md` in order. Not called during run (live left-panel updates are v2). Used for: initial display after init, and final text after run completes.
 
 - **`export()`** — Calls `export_to_docx()`, reads the output file, returns bytes
 
@@ -310,8 +311,8 @@ User uploads .docx
 User edits criteria + sets config, clicks START
   → POST /api/plugins/script-forge/init {input_text, criteria_text, config}
   → Returns {session_id, sequences: [...]}
-  → POST /api/plugins/script-forge/run {session_id}
-  → Frontend connects to GET /api/plugins/script-forge/stream?session={id}
+  → POST /api/plugins/script-forge/{session_id}/run
+  → Frontend connects to GET /api/plugins/script-forge/{session_id}/stream
 
 Each round completes
   → SSE event: round result
@@ -319,11 +320,11 @@ Each round completes
   → If user clicks a chart data point → selectedRound updates → dimension bars re-render
 
 User clicks STOP
-  → POST /api/plugins/script-forge/stop
+  → POST /api/plugins/script-forge/{session_id}/stop
   → SSE event: complete
 
 User clicks Export
-  → GET /api/plugins/script-forge/export → downloads .docx
+  → GET /api/plugins/script-forge/{session_id}/export → downloads .docx
 ```
 
 ---
@@ -423,7 +424,7 @@ Note: shadcn/ui components are copied into the project (not npm packages). Radix
 | Error | Handling |
 |---|---|
 | Claude CLI not found | SSE error event, frontend shows alert banner, suggests installing Claude |
-| Upload non-docx file | Frontend validation, reject before upload |
+| Upload wrong file type | Frontend validation: left panel accepts `.docx` only; criteria panel accepts `.docx` and `.md`. Reject other formats before upload. |
 | Backend crash mid-round | SSE connection drops, frontend shows "Connection lost, retrying..." with auto-reconnect. On reconnect: fetch `GET /status` to get full state (including all past rounds), then resubscribe to SSE stream. SSE does not replay missed events. |
 | Score parsing failure | Round marked as "error" status, timeline shows error card, loop continues |
 | Workspace lock conflict | API returns 409 Conflict, frontend shows "Another session is running" |
