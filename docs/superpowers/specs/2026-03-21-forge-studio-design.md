@@ -69,9 +69,9 @@ forge-studio/
 |---|---|---|---|
 | Model | Dropdown | Sonnet | Sonnet, Opus, Haiku |
 | Rounds | Number input | 10 | 1–100 |
-| Reasoning Effort | Dropdown | Medium | Low, Medium, High |
+| Reasoning Effort | Dropdown | Medium | Low, Medium, High (passed as `--reasoning-effort` flag to `claude -p`) |
 | Mode | Dropdown | Auto | Auto, Macro, Micro |
-| Keep Threshold | Number input | 1 | 0–10 |
+| Keep Threshold | Number input | 1 | 0–10 (passed to `run_loop` via new `keep_threshold` parameter) |
 
 **Start/Stop button** — Full-width, green "▶ START" / red "⏹ STOP" toggle
 
@@ -134,9 +134,9 @@ class RoundResult:
     delta: int
     target_dimension: str
     description: str
-    scores_before: dict[str, int]
-    scores_after: dict[str, int]
-    max_total: int
+    scores_before: dict[str, int]  # dimension → score
+    scores_after: dict[str, int]   # dimension → score
+    max_total: int                 # Sum of all dimension max scores (same for before/after)
 
 class ForgePlugin(Protocol):
     name: str            # e.g. "script-forge"
@@ -165,13 +165,49 @@ class ForgePlugin(Protocol):
 
 ### 3.2 Script-Forge Plugin
 
-The v1 plugin wraps the existing `script-forge` Python package:
+The v1 plugin wraps the existing `script-forge` Python package.
 
-- `initialize()` — Creates a temp workspace, writes input text to a temp docx, calls `split_screenplay()`, `derive_all()`, `git_init()`
-- `run()` — Calls `run_loop()` in a background thread, wraps each round's `ExperimentRecord` into `RoundResult`, yields via async queue
-- `stop()` — Sets a stop flag that the loop checks between rounds
-- `get_current_text()` — Reads and concatenates `sequences/*.md` from workspace
-- `export()` — Calls `export_to_docx()`, returns bytes
+#### 3.2.1 Required Changes to `script-forge` Core
+
+The plugin adapter requires these targeted changes to the existing `script-forge` package:
+
+1. **`ClaudeCLIBackend` — add `reasoning_effort` parameter:**
+   - Constructor: `def __init__(self, model, timeout, reasoning_effort="medium")`
+   - `query()`: append `--reasoning-effort {self.reasoning_effort}` to the `claude -p` command
+
+2. **`run_loop` — add `keep_threshold` parameter and `on_round` callback:**
+   - Signature: `def run_loop(workspace, mode, rounds, backend, sequence=None, keep_threshold=1, on_round=None, stop_event=None)`
+   - Replace hardcoded `delta >= 1` with `delta >= keep_threshold`
+   - After each round's `ExperimentRecord` is created, call `on_round(record)` if provided
+   - Check `stop_event.is_set()` at the top of each iteration to support graceful cancellation
+
+3. **No other changes** — all existing CLI behavior, models, and tests remain unchanged.
+
+#### 3.2.2 Plugin Methods
+
+- **`initialize()`** — Full workspace setup sequence:
+  1. Create workspace directory + subdirs (`input/`, `sequences/`, `derived/`, `experiments/`, `exports/`, `.script-forge/`)
+  2. Write input text to a temp `.docx` file (or `.txt` with docx wrapper)
+  3. Copy criteria text to `criteria.md`
+  4. Generate `project.toml` config
+  5. Create `.gitignore`
+  6. Run `split_screenplay()` to segment into sequences
+  7. Run `derive_all()` to generate synopsis + context (if backend available)
+  8. Run `git_init()` to set up git tracking
+  9. Return `{session_id, sequences: [...]}`
+
+- **`run()`** — Runs optimization in a background thread:
+  1. Create `threading.Event` as `stop_event`
+  2. Create `asyncio.Queue` as result channel
+  3. Define `on_round(record: ExperimentRecord)` callback that converts `ExperimentRecord` → `RoundResult` and puts it on the queue
+  4. Spawn `threading.Thread` calling `run_loop(workspace, ..., on_round=on_round, stop_event=stop_event, keep_threshold=config["keep_threshold"])`
+  5. `async for` on the queue, yielding `RoundResult` objects
+
+- **`stop()`** — Sets `stop_event`, which `run_loop` checks at the top of each iteration. The loop finishes the current round (no mid-round cancellation), then exits.
+
+- **`get_current_text()`** — Reads manifest, concatenates all `sequences/*.md` in order
+
+- **`export()`** — Calls `export_to_docx()`, reads the output file, returns bytes
 
 ---
 
@@ -179,16 +215,20 @@ The v1 plugin wraps the existing `script-forge` Python package:
 
 ### 4.1 REST Endpoints
 
+v1 allows one active session per plugin at a time. Session ID is returned by `init` and required on all subsequent calls.
+
 ```
-POST   /api/plugins/{name}/init     — Upload input + criteria text, get session ID
-POST   /api/plugins/{name}/run      — Start optimization (returns immediately)
-POST   /api/plugins/{name}/stop     — Stop running loop
-GET    /api/plugins/{name}/status   — Get current state
-GET    /api/plugins/{name}/text     — Get current optimized text
-GET    /api/plugins/{name}/export   — Download result docx
-GET    /api/plugins/{name}/stream   — SSE stream of round results
-DELETE /api/plugins/{name}/session  — Clean up workspace
+POST   /api/plugins/{name}/init                — Upload input + criteria text, get session ID
+POST   /api/plugins/{name}/{session_id}/run    — Start optimization (returns immediately)
+POST   /api/plugins/{name}/{session_id}/stop   — Stop running loop
+GET    /api/plugins/{name}/{session_id}/status  — Get current state (full rounds history)
+GET    /api/plugins/{name}/{session_id}/text    — Get current optimized text
+GET    /api/plugins/{name}/{session_id}/export  — Download result docx
+GET    /api/plugins/{name}/{session_id}/stream  — SSE stream of round results
+DELETE /api/plugins/{name}/{session_id}         — Clean up workspace
 ```
+
+If a session is already active and `init` is called again, return 409 Conflict.
 
 ### 4.2 SSE Event Format
 
@@ -205,7 +245,7 @@ data: {"message": "Claude CLI not found", "round": 6}
 
 ### 4.3 File Upload
 
-`POST /api/upload` — Multipart form upload for `.docx` files. Returns extracted text.
+`POST /api/upload` — Multipart form upload. Accepts `.docx` (extracts text via python-docx) and `.md`/`.txt` (reads as-is). Returns extracted text.
 
 ```json
 {"text": "第一集 死神来了\n\n场景一：殡仪馆 · 夜\n...", "filename": "screenplay.docx", "size_kb": 156}
@@ -323,19 +363,19 @@ forge-studio = "forge_studio.cli:app"
 ```
 
 ```json
-// frontend/package.json
+// frontend/package.json (illustrative — exact versions resolved by create-next-app + shadcn init)
 {
   "dependencies": {
     "next": "^14",
     "react": "^18",
     "recharts": "^2",
-    "@radix-ui/react-*": "latest",
-    "tailwindcss": "^3",
-    "class-variance-authority": "latest",
-    "lucide-react": "latest"
+    "lucide-react": "^0.400",
+    "class-variance-authority": "^0.7",
+    "tailwindcss": "^3"
   }
 }
 ```
+Note: shadcn/ui components are copied into the project (not npm packages). Radix primitives are installed per-component by `npx shadcn-ui add`.
 
 ---
 
@@ -384,6 +424,6 @@ forge-studio = "forge_studio.cli:app"
 |---|---|
 | Claude CLI not found | SSE error event, frontend shows alert banner, suggests installing Claude |
 | Upload non-docx file | Frontend validation, reject before upload |
-| Backend crash mid-round | SSE connection drops, frontend shows "Connection lost, retrying..." with auto-reconnect |
+| Backend crash mid-round | SSE connection drops, frontend shows "Connection lost, retrying..." with auto-reconnect. On reconnect: fetch `GET /status` to get full state (including all past rounds), then resubscribe to SSE stream. SSE does not replay missed events. |
 | Score parsing failure | Round marked as "error" status, timeline shows error card, loop continues |
 | Workspace lock conflict | API returns 409 Conflict, frontend shows "Another session is running" |
