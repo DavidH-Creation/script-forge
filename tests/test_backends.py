@@ -184,3 +184,31 @@ class TestClaudeCLIBackend:
         call_args = mock_run.call_args
         # Long prompts must be passed via input= kwarg, not as CLI argument
         assert call_args[1].get("input") == long_prompt
+
+    def test_reasoning_effort_in_command(self):
+        """reasoning_effort should appear as --reasoning-effort flag."""
+        with patch("script_forge.backends.claude_cli.shutil.which", return_value="/usr/bin/claude"):
+            backend = ClaudeCLIBackend(model="sonnet", timeout=60, reasoning_effort="high")
+
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="hello", stderr="")
+            backend.query("test prompt")
+
+        cmd = mock_run.call_args[0][0]
+        assert "--reasoning-effort" in cmd
+        idx = cmd.index("--reasoning-effort")
+        assert cmd[idx + 1] == "high"
+
+    def test_reasoning_effort_default_medium(self):
+        """Default reasoning_effort should be medium."""
+        with patch("script_forge.backends.claude_cli.shutil.which", return_value="/usr/bin/claude"):
+            backend = ClaudeCLIBackend(model="sonnet", timeout=60)
+
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="hello", stderr="")
+            backend.query("test prompt")
+
+        cmd = mock_run.call_args[0][0]
+        assert "--reasoning-effort" in cmd
+        idx = cmd.index("--reasoning-effort")
+        assert cmd[idx + 1] == "medium"

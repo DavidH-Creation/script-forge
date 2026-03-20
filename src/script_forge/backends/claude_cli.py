@@ -25,9 +25,10 @@ def _find_claude() -> str:
 class ClaudeCLIBackend:
     """Backend that calls Claude Code CLI via subprocess."""
 
-    def __init__(self, model: str = "sonnet", timeout: int = 300) -> None:
+    def __init__(self, model: str = "sonnet", timeout: int = 300, reasoning_effort: str = "medium") -> None:
         self.model = model
         self.timeout = timeout
+        self.reasoning_effort = reasoning_effort
         self._claude_path: str | None = None  # Lazy: resolved on first query
 
     def _get_claude_path(self) -> str:
@@ -43,11 +44,13 @@ class ClaudeCLIBackend:
 
         prompt_bytes = prompt.encode("utf-8")
         if len(prompt_bytes) < _MAX_ARG_BYTES:
-            cmd = [claude, "-p", prompt, "--model", self.model, "--no-input"]
+            cmd = [claude, "-p", prompt, "--model", self.model, "--no-input",
+                   "--reasoning-effort", self.reasoning_effort]
             stdin_input = None
         else:
             # Pipe long prompts via stdin (claude -p reads from stdin when given no positional arg)
-            cmd = [claude, "-p", "-", "--model", self.model, "--no-input"]
+            cmd = [claude, "-p", "-", "--model", self.model, "--no-input",
+                   "--reasoning-effort", self.reasoning_effort]
             stdin_input = prompt
 
         try:
