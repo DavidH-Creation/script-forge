@@ -43,11 +43,11 @@ class ClaudeCLIBackend:
 
         prompt_bytes = prompt.encode("utf-8")
         if len(prompt_bytes) < _MAX_ARG_BYTES:
-            cmd = [claude, "-p", prompt, "--model", self.model]
+            cmd = [claude, "-p", prompt, "--model", self.model, "--no-input"]
             stdin_input = None
         else:
             # Pipe long prompts via stdin (claude -p reads from stdin when given no positional arg)
-            cmd = [claude, "-p", "-", "--model", self.model]
+            cmd = [claude, "-p", "-", "--model", self.model, "--no-input"]
             stdin_input = prompt
 
         try:

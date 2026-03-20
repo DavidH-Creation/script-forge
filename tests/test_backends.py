@@ -50,6 +50,24 @@ class TestExtractJson:
         result = extract_json(raw)
         assert result["_rationale"]["情节设置"] == "情节紧凑"
 
+    def test_json_array(self):
+        """extract_json should handle JSON arrays too."""
+        raw = '[{"type": "scene", "match": "场1", "offset": 0}]'
+        result = extract_json(raw)
+        assert isinstance(result, list)
+        assert len(result) == 1
+        assert result[0]["type"] == "scene"
+
+    def test_json_array_in_code_fence(self):
+        raw = '```json\n[{"type": "scene"}]\n```'
+        result = extract_json(raw)
+        assert isinstance(result, list)
+
+    def test_json_array_embedded(self):
+        raw = 'Here are the markers:\n[{"type": "scene", "match": "INT."}]\nDone.'
+        result = extract_json(raw)
+        assert isinstance(result, list)
+
 
 from script_forge.backends.mock import MockBackend
 

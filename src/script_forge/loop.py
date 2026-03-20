@@ -59,6 +59,8 @@ def run_loop(
     existing = load_state(workspace)
     if existing is not None:
         state = existing
+        if state.current_mode != mode and state.auto_phase is None:
+            console.print(f"[yellow]Warning: saved state mode is '{state.current_mode}' but requested '{mode}'. Using saved state. Use --fresh to restart.[/yellow]")
         console.print(f"[yellow]Resuming from round {state.round_number}[/yellow]")
     else:
         state = ProjectState.default(mode=mode)
@@ -78,7 +80,7 @@ def run_loop(
             if state.current_mode == "macro":
                 _run_macro_round(workspace, state, criteria, backend)
             else:
-                _run_micro_round(workspace, state, criteria, backend, sequences)
+                _run_micro_round(workspace, state, criteria, backend, sequences, target_sequence=sequence)
         except Exception as e:
             logger.error("Round %d failed: %s", state.round_number, e)
             console.print(f"[red]Round {state.round_number} error: {e}[/red]")
@@ -116,6 +118,7 @@ def _run_micro_round(
     criteria: str,
     backend: BackendProtocol,
     sequences: list,
+    target_sequence: str | None = None,
 ) -> None:
     """Execute one micro round on the current sequence."""
     seq_id = state.current_sequence
@@ -196,8 +199,8 @@ def _run_micro_round(
     update_results_tsv(workspace, record)
     state.round_number += 1
 
-    # Check stall → move to next sequence
-    if state.stall_count >= 5 and state.auto_phase == "micro_sweep":
+    # Check stall → move to next sequence (works in both auto and standalone micro)
+    if state.stall_count >= 5 and target_sequence is None:
         state.sequences_completed.append(seq_id)
         state.stall_count = 0
         # Find next uncompleted sequence

@@ -59,6 +59,10 @@ class ScoreResult:
 
     @classmethod
     def from_dict(cls, d: dict) -> ScoreResult:
+        required = ("scores", "total", "max_total", "breakdown", "raw_runs")
+        missing = [k for k in required if k not in d]
+        if missing:
+            raise ValueError(f"ScoreResult missing required keys: {missing}")
         return cls(**d)
 
 

@@ -17,6 +17,15 @@ logger = logging.getLogger(__name__)
 def git_init(workspace: Path) -> None:
     """Initialize git in workspace and create initial commit."""
     subprocess.run(["git", "init"], cwd=workspace, capture_output=True, check=True)
+    # Set local user config so commit works even without global git config
+    subprocess.run(
+        ["git", "config", "user.email", "script-forge@local"],
+        cwd=workspace, capture_output=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Script-Forge"],
+        cwd=workspace, capture_output=True, check=True,
+    )
     subprocess.run(["git", "add", "."], cwd=workspace, capture_output=True, check=True)
     subprocess.run(
         ["git", "commit", "-m", "init: script-forge workspace"],
@@ -83,7 +92,7 @@ def discard_candidate(workspace: Path, sequence_id: str) -> None:
 
 
 def reconcile_workspace(workspace: Path) -> None:
-    """Recover from crash: restore orphan backups, clean dirty state."""
+    """Recover from crash: restore orphan backups, mark crashed experiments."""
     sf_dir = workspace / ".script-forge"
     if not sf_dir.exists():
         return
@@ -108,9 +117,32 @@ def reconcile_workspace(workspace: Path) -> None:
 
         backup.unlink(missing_ok=True)
 
-    # Note: we do NOT run `git checkout -- sequences/` here.
-    # Backup restoration should be sufficient. If files still differ
-    # from HEAD after restore, log a warning but don't force-discard.
+    # Mark last experiment in history as crashed if it wasn't finalized
+    _mark_last_experiment_crashed(workspace)
+
+
+def _mark_last_experiment_crashed(workspace: Path) -> None:
+    """If the last history entry is not keep/discard, mark it as crashed."""
+    import json
+
+    history_path = workspace / ".script-forge" / "history.jsonl"
+    if not history_path.exists():
+        return
+
+    lines = history_path.read_text(encoding="utf-8").strip().split("\n")
+    if not lines or not lines[-1].strip():
+        return
+
+    try:
+        last = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return
+
+    if last.get("status") not in ("keep", "discard", "crashed"):
+        last["status"] = "crashed"
+        lines[-1] = json.dumps(last, ensure_ascii=False)
+        history_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        logger.warning("Marked experiment %s as crashed", last.get("id"))
 
 
 def _get_short_hash(workspace: Path) -> str:
